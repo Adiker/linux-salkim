@@ -1,0 +1,210 @@
+name: Build Salkim (Zen 3)
+
+on:
+  schedule:
+    - cron: '37 3 * * *'
+  workflow_dispatch:
+    inputs:
+      rebuild:
+        description: Re-run validation even if this source revision is already released (does not replace it)
+        type: boolean
+        default: false
+
+concurrency:
+  group: salkim-stable-build-and-release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    if: github.repository == 'Adiker/linux-salkim'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      build: ${{ steps.plan.outputs.build }}
+      publish: ${{ steps.plan.outputs.publish }}
+      upstream_sha: ${{ steps.upstream.outputs.upstream_sha }}
+      kernel_sha: ${{ steps.upstream.outputs.kernel_sha }}
+      pkgdir: ${{ steps.upstream.outputs.pkgdir }}
+      version: ${{ steps.upstream.outputs.version }}
+      fingerprint: ${{ steps.upstream.outputs.fingerprint }}
+      tag: ${{ steps.upstream.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Resolve highest stable recipe and content fingerprint
+        id: upstream
+        shell: bash
+        run: |
+          git fetch --no-tags --depth=1 https://github.com/nanomatters/linux-salkim.git refs/heads/master
+          python3 ci/resolve.py FETCH_HEAD | tee -a "$GITHUB_OUTPUT"
+      - name: Check release ledger
+        id: plan
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.upstream.outputs.tag }}
+          VERSION: ${{ steps.upstream.outputs.version }}
+          REBUILD: ${{ inputs.rebuild && 'true' || 'false' }}
+        run: |
+          release=$(gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" |
+            jq -c --arg tag "$TAG" '[.[][] | select(.tag_name == $tag)] | first // empty')
+          if [[ -z "$release" ]] || [[ "$(jq -r '.draft' <<<"$release")" == true ]]; then
+            printf '%s\n' 'build=true' 'publish=true' >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          expected=$(printf '%s\n' SHA256SUMS build-info.txt \
+            "linux-salkim-zen3-$VERSION-x86_64.pkg.tar.zst" \
+            "linux-salkim-zen3-headers-$VERSION-x86_64.pkg.tar.zst" \
+            "linux-salkim-zen3-$VERSION-corresponding-source.tar.zst" | sort)
+          actual=$(jq -r '.assets[] | select(.state == "uploaded" and .size > 0) | .name' <<<"$release" | sort)
+          if [[ "$expected" != "$actual" ]]; then
+            echo "::error::Existing published release $TAG has unexpected assets; refusing to overwrite it."
+            exit 1
+          fi
+          printf 'build=%s\npublish=false\n' "$REBUILD" >>"$GITHUB_OUTPUT"
+          echo "Release $TAG already contains all expected assets."
+
+  build:
+    needs: resolve
+    if: needs.resolve.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 345
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Prepare runner workspace
+        shell: bash
+        run: |
+          df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+          # Only a fresh GitHub-hosted runner; these SDKs are unrelated to the build.
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          mkdir -p "$RUNNER_TEMP/salkim/dist" "$RUNNER_TEMP/salkim/ccache"
+          nproc
+          df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+      - name: Restore bounded compiler cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ runner.temp }}/salkim/ccache
+          key: salkim-zen3-ccache-v1-${{ runner.arch }}-${{ needs.resolve.outputs.pkgdir }}-${{ needs.resolve.outputs.fingerprint }}
+          restore-keys: |
+            salkim-zen3-ccache-v1-${{ runner.arch }}-${{ needs.resolve.outputs.pkgdir }}-
+      - name: Build and verify kernel, headers and corresponding source
+        shell: bash
+        env:
+          UPSTREAM_SHA: ${{ needs.resolve.outputs.upstream_sha }}
+          PKGDIR: ${{ needs.resolve.outputs.pkgdir }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          image=docker.io/library/archlinux:base-devel
+          docker pull "$image"
+          docker image inspect --format '{{json .RepoDigests}}' "$image"
+          docker run --rm \
+            --mount "type=bind,src=$GITHUB_WORKSPACE,dst=/work" \
+            --mount "type=bind,src=$RUNNER_TEMP/salkim/dist,dst=/dist" \
+            --mount "type=bind,src=$RUNNER_TEMP/salkim/ccache,dst=/ccache" \
+            --workdir /work \
+            --env CCACHE_DIR=/ccache --env CCACHE_MAXSIZE=1G \
+            "$image" bash -euo pipefail -c '
+              uid=$1 gid=$2; shift 2
+              groupadd --non-unique --gid "$gid" builduser
+              useradd --uid "$uid" --gid builduser --create-home --shell /bin/bash builduser
+              pacman -Sy --needed --noconfirm archlinux-keyring
+              pacman -Su --needed --noconfirm \
+                bc binutils cpio gettext git glibc libelf libgcc openssl pahole perl python \
+                rust rust-bindgen rust-src tar xxhash xz zlib zstd clang llvm lld \
+                ccache libarchive kmod curl ca-certificates elfutils rsync file
+              pacman -Scc --noconfirm
+              runuser -u builduser -- bash ./ci/build.sh "$@"
+            ' salkim-build "$(id -u)" "$(id -g)" "$UPSTREAM_SHA" "$PKGDIR" "$VERSION" /dist
+          df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+      - name: Save bounded compiler cache
+        if: success()
+        continue-on-error: true
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ runner.temp }}/salkim/ccache
+          key: salkim-zen3-ccache-v1-${{ runner.arch }}-${{ needs.resolve.outputs.pkgdir }}-${{ needs.resolve.outputs.fingerprint }}
+      - name: Upload verified release inputs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: salkim-release
+          path: ${{ runner.temp }}/salkim/dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+  publish:
+    needs: [resolve, build]
+    if: needs.resolve.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: salkim-release
+          path: release
+      - name: Verify the exact asset set and hashes
+        shell: bash
+        working-directory: release
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          expected=$(printf '%s\n' SHA256SUMS build-info.txt \
+            "linux-salkim-zen3-$VERSION-x86_64.pkg.tar.zst" \
+            "linux-salkim-zen3-headers-$VERSION-x86_64.pkg.tar.zst" \
+            "linux-salkim-zen3-$VERSION-corresponding-source.tar.zst" | sort)
+          actual=$(find . -mindepth 1 -maxdepth 1 -type f -size +0c -printf '%f\n' | sort)
+          [[ "$expected" == "$actual" && "$(find . -mindepth 1 -maxdepth 1 | wc -l)" == 5 ]]
+          # Do not let a build-produced manifest name arbitrary runner paths.
+          awk 'length($1)!=64 || $1 !~ /^[[:xdigit:]]+$/ || NF!=2 {exit 1}' SHA256SUMS
+          expected_hashes=$(sed '/^SHA256SUMS$/d' <<<"$expected")
+          actual_hashes=$(awk '{sub(/^\*/, "", $2); print $2}' SHA256SUMS | sort)
+          [[ "$expected_hashes" == "$actual_hashes" ]]
+          sha256sum --strict --check SHA256SUMS
+      - name: Publish a complete release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          UPSTREAM: ${{ needs.resolve.outputs.upstream_sha }}
+          KERNEL: ${{ needs.resolve.outputs.kernel_sha }}
+          FINGERPRINT: ${{ needs.resolve.outputs.fingerprint }}
+        run: |
+          release=$(gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" |
+            jq -c --arg tag "$TAG" '[.[][] | select(.tag_name == $tag)] | first // empty')
+          if [[ -n "$release" && "$(jq -r '.draft' <<<"$release")" != true ]]; then
+            echo "::error::Release $TAG is already public; refusing to overwrite it."
+            exit 1
+          fi
+          title="Linux Salkim $VERSION (Zen 3)"
+          notes=$(printf 'Packaging upstream: %s\nKernel upstream: %s\nBuild fingerprint: %s\nCI recipe: %s\n\nSee README for installation and Secure Boot limitations. SHA256SUMS covers the packages, exact corresponding source and build metadata.\n' \
+              "$UPSTREAM" "$KERNEL" "$FINGERPRINT" "$GITHUB_SHA")
+          if [[ -z "$release" ]]; then
+            gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "$title" --notes "$notes"
+          else
+            gh release edit "$TAG" --target "$GITHUB_SHA" --title "$title" --notes "$notes"
+          fi
+          gh release upload "$TAG" release/* --clobber
+          expected_assets=$(for file in release/*; do
+            digest=$(sha256sum "$file")
+            printf '%s %s sha256:%s\n' "${file##*/}" "$(stat -c %s "$file")" "${digest%% *}"
+          done | sort)
+          uploaded_assets=$(gh release view "$TAG" --json isDraft,assets |
+            jq -er 'select(.isDraft) | .assets[] | select(.state == "uploaded") | "\(.name) \(.size) \(.digest)"' | sort)
+          if [[ "$expected_assets" != "$uploaded_assets" ]]; then
+            echo "::error::Release draft asset names, sizes or digests differ from the verified build; leaving it unpublished."
+            exit 1
+          fi
+          gh release edit "$TAG" --draft=false --latest
+          gh release view "$TAG" --json url,isDraft,assets \
+            --jq '{url,isDraft,assets:[.assets[].name]}'
