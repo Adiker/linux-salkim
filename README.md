@@ -1,6 +1,6 @@
 # Linux Salkim
 
-> **Adiker build:** [Automatyczne paczki Arch Linux / EndeavourOS (Zen 3)](README.ci.md).
+> **Adiker build:** [Automated Arch Linux / EndeavourOS packages (Zen 3)](README.ci.md) · [Polski](README.ci.pl.md).
 
 Linux kernel packages with Salkim's AMDGPU and ntsync IOCP changes.
 
