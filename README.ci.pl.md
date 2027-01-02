@@ -14,6 +14,20 @@ Ten fork buduje osobny pakiet kernela Salkim dla Ryzenów Zen 3, w tym Ryzen 7 5
 
 ## Instalacja i aktualizacja
 
+### Opcja 1: AUR (`linux-salkim-zen3-bin`)
+
+Gotowe pakiety z GitHub Releases są dostępne także w AUR jako pakiet dzielony (`linux-salkim-zen3-bin` i `linux-salkim-zen3-headers-bin`), aktualizowany automatycznie po publikacji nowego wydania:
+
+```bash
+yay -S linux-salkim-zen3-bin linux-salkim-zen3-headers-bin
+# lub z paru:
+paru -S linux-salkim-zen3-bin linux-salkim-zen3-headers-bin
+```
+
+Kolejne aktualizacje wykonuje Twój helper AUR (`yay -Syu` / `paru -Syu`). Po instalacji sprawdź punkty 3–4 poniżej (initramfs, bootloader i moduły).
+
+### Opcja 2: Ręczna instalacja z GitHub Releases
+
 1. Z [wybranego wydania](https://github.com/Adiker/linux-salkim/releases) pobierz **oba pakiety z tej samej wersji** (`linux-salkim-zen3` i `linux-salkim-zen3-headers`) oraz `SHA256SUMS` do pustego katalogu. Zostaw zainstalowany oficjalny kernel Arch.
 2. Zweryfikuj sumy i zainstaluj oba pakiety. W wyniku komendy z sumami muszą być dwie osobne pozycje `.pkg.tar.zst: OK`; pozostałych assetów nie musisz pobierać do instalacji:
 
@@ -70,6 +84,9 @@ Kod Sparse Mapping i User Queues jest z kernela Salkim, a AMDGPU i rozszerzony N
 2. Usuń **tylko** pakiety Salkima:
 
    ```bash
+   # Jeśli instalowano z AUR:
+   sudo pacman -R linux-salkim-zen3-headers-bin linux-salkim-zen3-bin
+   # Jeśli instalowano ręcznie z GitHub Releases:
    sudo pacman -R linux-salkim-zen3-headers linux-salkim-zen3
    ```
 

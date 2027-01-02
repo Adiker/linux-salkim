@@ -9,6 +9,10 @@ on:
         description: Re-run validation even if this source revision is already released (does not replace it)
         type: boolean
         default: false
+      publish_aur:
+        description: Publish the resolved released version to AUR without rebuilding
+        type: boolean
+        default: false
 
 concurrency:
   group: salkim-stable-build-and-release
@@ -208,3 +212,83 @@ jobs:
           gh release edit "$TAG" --draft=false --latest
           gh release view "$TAG" --json url,isDraft,assets \
             --jq '{url,isDraft,assets:[.assets[].name]}'
+
+  publish-aur:
+    needs: [resolve, publish]
+    if: |
+      always() &&
+      github.repository == 'Adiker/linux-salkim' &&
+      needs.resolve.result == 'success' &&
+      ((needs.resolve.outputs.publish == 'true' && needs.publish.result == 'success') ||
+       (github.event_name == 'workflow_dispatch' && inputs.publish_aur && needs.publish.result == 'skipped'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check AUR credentials
+        id: auth
+        shell: bash
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          if [[ -z "$AUR_SSH_PRIVATE_KEY" ]]; then
+            echo "::notice::AUR_SSH_PRIVATE_KEY secret is not configured; skipping AUR publish."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        if: steps.auth.outputs.configured == 'true'
+        with:
+          persist-credentials: false
+      - name: Download release SHA256SUMS and render AUR metadata
+        if: steps.auth.outputs.configured == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          AUR_USER_NAME: ${{ vars.AUR_USER_NAME || 'Adiker' }}
+          AUR_USER_EMAIL: ${{ vars.AUR_USER_EMAIL || '40745238+Adiker@users.noreply.github.com' }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/aur-release" "$RUNNER_TEMP/aur-rendered"
+          gh release download "$TAG" --pattern SHA256SUMS --dir "$RUNNER_TEMP/aur-release" --clobber
+          python3 ci/render-aur.py \
+            --version "$VERSION" \
+            --tag "$TAG" \
+            --sha256sums "$RUNNER_TEMP/aur-release/SHA256SUMS" \
+            --maintainer "$AUR_USER_NAME <$AUR_USER_EMAIL>" \
+            --outdir "$RUNNER_TEMP/aur-rendered"
+      - name: Push PKGBUILD and .SRCINFO to AUR
+        if: steps.auth.outputs.configured == 'true'
+        shell: bash
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          AUR_USER_NAME: ${{ vars.AUR_USER_NAME || 'Adiker' }}
+          AUR_USER_EMAIL: ${{ vars.AUR_USER_EMAIL || '40745238+Adiker@users.noreply.github.com' }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          install -d -m 700 "$HOME/.ssh"
+          trap 'rm -f "$HOME/.ssh/aur"' EXIT
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > "$HOME/.ssh/aur"
+          chmod 600 "$HOME/.ssh/aur"
+          ssh-keyscan -t ed25519 aur.archlinux.org >> "$HOME/.ssh/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/aur -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
+
+          git clone ssh://aur@aur.archlinux.org/linux-salkim-zen3-bin.git "$RUNNER_TEMP/aur-repo"
+          cp "$RUNNER_TEMP/aur-rendered/PKGBUILD" "$RUNNER_TEMP/aur-rendered/.SRCINFO" "$RUNNER_TEMP/aur-repo/"
+
+          cd "$RUNNER_TEMP/aur-repo"
+          git config user.name "$AUR_USER_NAME"
+          git config user.email "$AUR_USER_EMAIL"
+          if [[ -z "$(git status --porcelain)" ]]; then
+            echo "AUR package linux-salkim-zen3-bin is already up to date at $VERSION."
+            exit 0
+          fi
+          git add PKGBUILD .SRCINFO
+          git commit -m "Update to $VERSION ($TAG)"
+          git push origin HEAD:master
